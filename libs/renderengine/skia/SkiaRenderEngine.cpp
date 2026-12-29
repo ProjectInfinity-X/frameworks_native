@@ -1172,7 +1172,8 @@ void SkiaRenderEngine::drawLayersInternal(
         const auto [bounds, roundRectClip] =
                 getBoundsAndClip(layer.geometry.boundaries, layer.geometry.roundedCornersCrop,
                                  layer.geometry.roundedCornersRadii);
-        bool shouldProcessBlur = (mBlurFilter && layerSamplesBehind(layer, ctModifiesAlpha));
+        const bool layerIsBlurred = (mBlurFilter && layerSamplesBehind(layer, ctModifiesAlpha));
+        bool shouldProcessBlur = layerIsBlurred;
         float blurScale = 1.0f;
         float regionBlurScale = 1.0f;
         uint32_t effectiveBackgroundBlurRadius = 0;
@@ -1840,9 +1841,15 @@ void SkiaRenderEngine::drawLayersInternal(
                 canvas->restore();
             }
         } else if (!bounds.isRect()) {
+            if (layerIsBlurred) {
+                paint.setDither(true);
+            }
             paint.setAntiAlias(true);
             canvas->drawRRect(bounds, paint);
         } else {
+            if (layerIsBlurred) {
+                paint.setDither(true);
+            }
             canvas->drawRect(bounds.rect(), paint);
         }
         if (kGaneshFlushAfterEveryLayer) {
