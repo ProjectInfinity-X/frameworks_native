@@ -388,10 +388,6 @@ SkiaRenderEngine::~SkiaRenderEngine() { }
 void SkiaRenderEngine::finishRenderingAndAbandonContexts() {
     std::lock_guard<std::mutex> lock(mRenderingMutex);
 
-    mBlurCache.clear();
-    mTransientTextureCache.clear();
-    mTextureCacheOutputBuffers.clear();
-
     if (mBlurFilter) {
         delete mBlurFilter;
     }
@@ -548,25 +544,18 @@ void SkiaRenderEngine::mapExternalTextureBuffer(const sp<GraphicBuffer>& buffer,
     auto& cache = mTextureCache;
 
     std::lock_guard<std::mutex> lock(mRenderingMutex);
-    const auto id = buffer->getId();
-    mGraphicBufferExternalRefs[id]++;
+    mGraphicBufferExternalRefs[buffer->getId()]++;
 
-    if (const auto& iter = cache.find(id); iter == cache.end()) {
-        bool outputBuffer = isRenderable;
+    if (const auto& iter = cache.find(buffer->getId()); iter == cache.end()) {
         if (FlagManager::getInstance().renderable_buffer_usage()) {
             isRenderable = buffer->getUsage() & GRALLOC_USAGE_HW_RENDER;
-            outputBuffer = isRenderable;
         }
-        auto imageTextureRef = takeTransientBackendTexture(buffer, outputBuffer);
-        if (!imageTextureRef) {
-            std::unique_ptr<SkiaBackendTexture> backendTexture =
-                    context->makeBackendTexture(buffer->toAHardwareBuffer(), isRenderable);
-            imageTextureRef =
-                    std::make_shared<AutoBackendTexture::LocalRef>(std::move(backendTexture),
-                                                                   mTextureCleanupMgr);
-        }
-        cache.insert({id, imageTextureRef});
-        mTextureCacheOutputBuffers[id] = outputBuffer;
+        std::unique_ptr<SkiaBackendTexture> backendTexture =
+                context->makeBackendTexture(buffer->toAHardwareBuffer(), isRenderable);
+        auto imageTextureRef =
+                std::make_shared<AutoBackendTexture::LocalRef>(std::move(backendTexture),
+                                                               mTextureCleanupMgr);
+        cache.insert({buffer->getId(), imageTextureRef});
     }
 }
 
@@ -596,13 +585,7 @@ void SkiaRenderEngine::unmapExternalTextureBuffer(sp<GraphicBuffer>&& buffer) {
         useProtectedContext(buffer->getUsage() & GRALLOC_USAGE_PROTECTED);
 
         if (iter->second == 0) {
-            const auto cacheIter = mTextureCache.find(buffer->getId());
-            const auto outputIter = mTextureCacheOutputBuffers.find(buffer->getId());
-            if (cacheIter != mTextureCache.end() && outputIter != mTextureCacheOutputBuffers.end()) {
-                storeTransientBackendTexture(buffer, outputIter->second, cacheIter->second);
-            }
             mTextureCache.erase(buffer->getId());
-            mTextureCacheOutputBuffers.erase(buffer->getId());
             mGraphicBufferExternalRefs.erase(buffer->getId());
         }
 
@@ -614,47 +597,6 @@ void SkiaRenderEngine::unmapExternalTextureBuffer(sp<GraphicBuffer>&& buffer) {
     }
 }
 
-std::shared_ptr<AutoBackendTexture::LocalRef> SkiaRenderEngine::takeTransientBackendTexture(
-        const sp<GraphicBuffer>& buffer, bool isOutputBuffer) {
-    if (isProtected()) {
-        return nullptr;
-    }
-
-    const auto id = buffer->getId();
-    for (auto it = mTransientTextureCache.begin(); it != mTransientTextureCache.end(); ++it) {
-        if (it->id != id || it->isOutputBuffer != isOutputBuffer) {
-            continue;
-        }
-
-        auto texture = it->texture;
-        mTransientTextureCache.erase(it);
-        return texture;
-    }
-    return nullptr;
-}
-
-void SkiaRenderEngine::storeTransientBackendTexture(
-        const sp<GraphicBuffer>& buffer, bool isOutputBuffer,
-        const std::shared_ptr<AutoBackendTexture::LocalRef>& texture) {
-    if (isProtected() || (buffer->getUsage() & GRALLOC_USAGE_PROTECTED)) {
-        return;
-    }
-
-    const auto id = buffer->getId();
-    for (auto it = mTransientTextureCache.begin(); it != mTransientTextureCache.end();) {
-        if (it->id == id && it->isOutputBuffer == isOutputBuffer) {
-            it = mTransientTextureCache.erase(it);
-        } else {
-            ++it;
-        }
-    }
-
-    mTransientTextureCache.push_front({id, buffer, isOutputBuffer, texture});
-    while (mTransientTextureCache.size() > kTransientBackendTextureCacheMaxEntries) {
-        mTransientTextureCache.pop_back();
-    }
-}
-
 std::shared_ptr<AutoBackendTexture::LocalRef> SkiaRenderEngine::getOrCreateBackendTexture(
         const sp<GraphicBuffer>& buffer, bool isOutputBuffer) {
     // Do not lookup the buffer in the cache for protected contexts
@@ -662,17 +604,11 @@ std::shared_ptr<AutoBackendTexture::LocalRef> SkiaRenderEngine::getOrCreateBacke
         if (const auto& it = mTextureCache.find(buffer->getId()); it != mTextureCache.end()) {
             return it->second;
         }
-        if (auto texture = takeTransientBackendTexture(buffer, isOutputBuffer)) {
-            storeTransientBackendTexture(buffer, isOutputBuffer, texture);
-            return texture;
-        }
     }
     std::unique_ptr<SkiaBackendTexture> backendTexture =
             getActiveContext()->makeBackendTexture(buffer->toAHardwareBuffer(), isOutputBuffer);
-    auto texture = std::make_shared<AutoBackendTexture::LocalRef>(std::move(backendTexture),
-                                                                  mTextureCleanupMgr);
-    storeTransientBackendTexture(buffer, isOutputBuffer, texture);
-    return texture;
+    return std::make_shared<AutoBackendTexture::LocalRef>(std::move(backendTexture),
+                                                          mTextureCleanupMgr);
 }
 
 bool SkiaRenderEngine::canSkipPostRenderCleanup() const {
@@ -1247,72 +1183,6 @@ void SkiaRenderEngine::drawLayersInternal(
 
             // TODO(b/182216890): Filter out empty layers earlier
             if (blurRect.width() > 0 && blurRect.height() > 0) {
-                auto computeBlurInputHash = [&]() -> std::pair<bool, uint64_t> {
-                    uint64_t h = 14695981039346656037ULL;
-                    const auto mix = [&h](uint64_t v) {
-                        h ^= v;
-                        h *= 1099511628211ULL;
-                    };
-                    const auto mixFloat = [&mix](float f) {
-                        uint32_t bits;
-                        memcpy(&bits, &f, sizeof(f));
-                        mix(bits);
-                    };
-                    mix(static_cast<uint32_t>(display.outputDataspace));
-                    mixFloat(display.maxLuminance);
-                    for (const auto& l : layers) {
-                        if (&l == &layer) break;
-                        if (l.source.buffer.buffer) {
-                            if (l.source.buffer.frameNumber == 0) {
-                                return {false, 0};
-                            }
-                            mix(l.source.buffer.buffer->getId());
-                            mix(l.source.buffer.frameNumber);
-                        }
-                        mixFloat(float(l.source.solidColor.r));
-                        mixFloat(float(l.source.solidColor.g));
-                        mixFloat(float(l.source.solidColor.b));
-                        mixFloat(float(l.alpha));
-                        const auto& m = l.geometry.positionTransform;
-                        for (int r = 0; r < 4; ++r) {
-                            for (int c = 0; c < 4; ++c) {
-                                mixFloat(float(m[r][c]));
-                            }
-                        }
-                        const auto& b = l.geometry.boundaries;
-                        mixFloat(b.left);
-                        mixFloat(b.top);
-                        mixFloat(b.right);
-                        mixFloat(b.bottom);
-                    }
-                    return {true, h};
-                };
-
-                auto lookupBlurCache = [&](uint32_t radius, const SkIRect& rect,
-                                           uint64_t inputHash) -> sk_sp<SkImage> {
-                    for (auto it = mBlurCache.begin(); it != mBlurCache.end(); ++it) {
-                        if (it->blurRadius == radius && it->inputHash == inputHash &&
-                            it->blurRect == rect) {
-                            sk_sp<SkImage> img = it->image;
-                            if (it != mBlurCache.begin()) {
-                                BlurCacheEntry entry = std::move(*it);
-                                mBlurCache.erase(it);
-                                mBlurCache.push_front(std::move(entry));
-                            }
-                            return img;
-                        }
-                    }
-                    return nullptr;
-                };
-
-                auto storeBlurCache = [&](sk_sp<SkImage> image, uint32_t radius,
-                                          const SkIRect& rect, uint64_t inputHash) {
-                    mBlurCache.push_front({std::move(image), inputHash, radius, rect});
-                    if (mBlurCache.size() > kBlurCacheMaxEntries) {
-                        mBlurCache.pop_back();
-                    }
-                };
-
                 // if multiple layers have blur, then we need to take a snapshot now because
                 // only the lowest layer will have blurImage populated earlier
                 if (!blurInput) {
@@ -1336,27 +1206,17 @@ void SkiaRenderEngine::drawLayersInternal(
                     }
                 }
 
-                const SkIRect blurRectI = blurRect.roundOut();
-                const auto [cacheableBlurInput, blurInputHash] = computeBlurInputHash();
-
                 sk_sp<SkImage> temporaryBlurredImage = nullptr; // Might be reused by blur regions.
                 if (effectiveBackgroundBlurRadius > 0) {
                     const uint32_t blurRadius =
                             mBlurFilter->effectiveRadius(effectiveBackgroundBlurRadius);
                     SFTRACE_NAME("BackgroundBlur");
-                    sk_sp<SkImage> blurredImage;
-                    if (cacheableBlurInput) {
-                        blurredImage = lookupBlurCache(blurRadius, blurRectI, blurInputHash);
-                    }
-                    if (!blurredImage) {
-                        blurredImage =
-                                mBlurFilter->generateTemporaryImage(context, display, blurRadius,
-                                                                    blurInput, blurRect);
-                        if (cacheableBlurInput) {
-                            storeBlurCache(blurredImage, blurRadius, blurRectI, blurInputHash);
-                        }
-                    }
-                    temporaryBlurredImage = blurredImage;
+                    // Result is only valid until the next call to generateTemporaryImage (for a
+                    // given BlurFilter). Safe to invalidate after all desired drawBlurRegion
+                    // invocations have been made for a particular blurred SkImage.
+                    temporaryBlurredImage =
+                            mBlurFilter->generateTemporaryImage(context, display, blurRadius,
+                                                                blurInput, blurRect);
 
                     mBlurFilter->drawBlurRegion(canvas, bounds, blurRadius,
                                                 layer.backgroundBlurScale, blurScale, blurRect,
@@ -1388,13 +1248,13 @@ void SkiaRenderEngine::drawLayersInternal(
 
                     const auto drawRegion =
                             [this, canvas, &blurRect, &blurInput,
-                             regionBlurScale](const sk_sp<SkImage>& blurredImage,
+                             regionBlurScale](const sk_sp<SkImage>& temporaryBlurredImage,
                                               const uint32_t blurRadius,
                                               const BlurRegion& region) {
                                 const float effectiveAlpha = region.alpha * regionBlurScale;
                                 mBlurFilter->drawBlurRegion(canvas, getBlurRRect(region),
                                                             blurRadius, 1.0f, effectiveAlpha,
-                                                            blurRect, blurredImage,
+                                                            blurRect, temporaryBlurredImage,
                                                             blurInput);
                             };
 
@@ -1415,21 +1275,14 @@ void SkiaRenderEngine::drawLayersInternal(
 
                     // Draw remaining regions for each blur radius.
                     for (const auto& [radius, regions] : regionsPerRadius) {
-                        sk_sp<SkImage> blurredImage;
-                        if (cacheableBlurInput) {
-                            blurredImage = lookupBlurCache(radius, blurRectI, blurInputHash);
-                        }
-                        if (!blurredImage) {
+                        {
                             SFTRACE_NAME("BlurRegion");
-                            blurredImage =
+                            temporaryBlurredImage =
                                     mBlurFilter->generateTemporaryImage(context, display, radius,
                                                                         blurInput, blurRect);
-                            if (cacheableBlurInput) {
-                                storeBlurCache(blurredImage, radius, blurRectI, blurInputHash);
-                            }
                         }
                         for (const BlurRegion& region : regions) {
-                            drawRegion(blurredImage, radius, region);
+                            drawRegion(temporaryBlurredImage, radius, region);
                         }
                     }
                 }
@@ -1988,12 +1841,6 @@ void SkiaRenderEngine::drawShadow(SkCanvas* canvas,
 }
 
 void SkiaRenderEngine::onActiveDisplaySizeChanged(ui::Size size) {
-    {
-        std::lock_guard<std::mutex> lock(mRenderingMutex);
-        mBlurCache.clear();
-        mTransientTextureCache.clear();
-    }
-
     // This cache multiplier was selected based on review of cache sizes relative
     // to the screen resolution. Looking at the worst case memory needed by blur (~1.5x),
     // shadows (~1x), and general data structures (e.g. vertex buffers) we selected this as a
