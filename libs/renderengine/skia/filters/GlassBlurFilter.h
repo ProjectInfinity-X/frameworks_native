@@ -48,7 +48,6 @@ public:
 private:
     sk_sp<SkRuntimeEffect> mHalfResDownSampleBlurEffect;
     sk_sp<SkRuntimeEffect> mUpSampleBlurEffect;
-    sk_sp<SkRuntimeEffect> mRotatedUpSampleBlurEffect;
 
     static constexpr float kRadiusToSigma = 0.577350269f;
     float mInputScale = 0.1667f;

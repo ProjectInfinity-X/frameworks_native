@@ -80,20 +80,6 @@ const SkString kEffectSource_GlassBlurFilter_UpSampleEffect(
         "    return half4(c * half(0.125), half(1.0));\n"
         "}");
 
-const SkString kEffectSource_GlassBlurFilter_FinalUpSampleEffect(
-        "uniform shader child;\n"
-        "uniform float4 in_offsets;\n"
-        "half4 main(float2 xy) {\n"
-        "    float2 d0 = in_offsets.xy;\n"
-        "    float2 d1 = in_offsets.zw;\n"
-        "    half3 c = child." "ev" "al(xy).rgb * half(4.0);\n"
-        "    c += child." "ev" "al(xy + d0).rgb;\n"
-        "    c += child." "ev" "al(xy - d0).rgb;\n"
-        "    c += child." "ev" "al(xy + d1).rgb;\n"
-        "    c += child." "ev" "al(xy - d1).rgb;\n"
-        "    return half4(c * half(0.125), half(1.0));\n"
-        "}");
-
 const SkString kEffectSource_KawaseBlurEffect(
         "uniform shader child;"
         "uniform float in_blurOffset;"
@@ -178,7 +164,6 @@ GlassBlurFilter::GlassBlurFilter(RuntimeEffectManager& effectManager)
     mHalfResDownSampleBlurEffect =
             effectManager.mKnownEffects[kKawaseBlurDualFilterV2_HalfResDownSampleBlurEffect];
     mUpSampleBlurEffect = effectManager.mKnownEffects[kGlassBlurFilter_UpSampleEffect];
-    mRotatedUpSampleBlurEffect = effectManager.mKnownEffects[kGlassBlurFilter_FinalUpSampleEffect];
     mInputScale = readGlassInputScale();
     mRadiusToScaledRadius = mInputScale * kRadiusToSigma;
 }
@@ -312,9 +297,6 @@ sk_sp<SkImage> GlassBlurFilter::generate(SkiaGpuContext* context, const uint32_t
         const int newW = w0 >> index;
         const int newH = h0 >> index;
         SkImageInfo info = input->imageInfo().makeWH(newW, newH).makeAlphaType(kOpaque_SkAlphaType);
-        if (info.colorType() == kRGBA_F16_SkColorType) {
-            info = info.makeColorType(kRGBA_8888_SkColorType);
-        }
         return obtainSurface(context, info, index);
     };
 
